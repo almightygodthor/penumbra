@@ -34,6 +34,7 @@ use ratatui::widgets::{
 use unicode_width::UnicodeWidthStr;
 
 use super::actions::{actions, load_scatter_review};
+use super::scatter::{ScatterPicker, ScatterPickerResult};
 use super::worker::{ConnectParams, DeviceCommand, DeviceEvent, DeviceStatus, ScatterReviewItem};
 use crate::app::{AppCtx, AppPage};
 use crate::components::footer::Footer;
@@ -79,6 +80,7 @@ pub struct DevicePage {
     partition_list: SelectableList,
     saved_partition_items: Option<Vec<ListItemEntry>>,
     explorer: Option<FileExplorer>,
+    scatter_picker: Option<ScatterPicker>,
     current_time: String,
 
     focused: FocusedPanel,
@@ -87,7 +89,6 @@ pub struct DevicePage {
     reconnect: bool,
     busy: bool,
     explorer_dirs_only: bool,
-    scatter_picker: bool,
     scatter_review_mode: bool,
     scatter_items: Vec<ScatterReviewItem>,
     scatter_path: Option<PathBuf>,
@@ -142,11 +143,11 @@ impl DevicePage {
             partition_list,
             saved_partition_items: None,
             explorer: None,
+            scatter_picker: None,
             focused: FocusedPanel::Menu,
             reconnect: true,
             busy: false,
             explorer_dirs_only: false,
-            scatter_picker: false,
             scatter_review_mode: false,
             scatter_items: Vec::new(),
             scatter_path: None,
@@ -204,6 +205,7 @@ impl DevicePage {
         self.activity = Activity::Idle;
         self.progress_bar.reset();
         self.explorer = None;
+        self.scatter_picker = None;
         self.focused = FocusedPanel::Menu;
         self.busy = false;
         self.header_status = None;
@@ -430,7 +432,7 @@ impl DevicePage {
                 // Scatter image review is the only local action; find it by
                 // label so adding actions after it cannot route them to the picker.
                 if actions().get(idx).is_some_and(|action| action.label() == "Flash from scatter file") {
-                    self.open_scatter_picker(ctx);
+                    self.open_scatter_picker();
                     return;
                 }
 
@@ -446,14 +448,8 @@ impl DevicePage {
         }
     }
 
-    fn open_scatter_picker(&mut self, ctx: &mut AppCtx) {
-        match FileExplorer::new("Select scatter file") {
-            Ok(explorer) => {
-                self.scatter_picker = true;
-                self.explorer = Some(explorer.extensions(&["txt", "xml"]));
-            }
-            Err(e) => { error_dialog!(ctx, format!("Failed to open file browser: {e}")); }
-        }
+    fn open_scatter_picker(&mut self) {
+        self.scatter_picker = Some(ScatterPicker::open());
     }
 
     fn begin_scatter_review(&mut self, ctx: &mut AppCtx, path: PathBuf) {
@@ -844,6 +840,8 @@ impl DevicePage {
     const fn hints(&self) -> &'static str {
         if self.explorer.is_some() {
             "[↑/↓] Navigate • [Enter] Select • [Esc] Cancel"
+        } else if self.scatter_picker.is_some() {
+            "[↑/↓] Navigate • [Enter] Select • [Esc] Cancel"
         } else if matches!(self.focused, FocusedPanel::PartitionMenu) {
             "[↑/↓] Navigate • [Space] Toggle • [Enter] Confirm • [Esc] Cancel"
         } else if self.slot_mode {
@@ -918,6 +916,13 @@ impl Page for DevicePage {
             Clear.render(popup_area, buf);
             explorer.render(popup_area, buf, &ctx.theme);
         }
+
+        if let Some(picker) = &mut self.scatter_picker {
+            let popup_area = area.centered_pct(80, 80);
+            let buf = frame.buffer_mut();
+            Clear.render(popup_area, buf);
+            picker.render(popup_area, buf, &ctx.theme);
+        }
     }
 
     fn handle_input(&mut self, ctx: &mut AppCtx, key: KeyEvent) {
@@ -930,22 +935,27 @@ impl Page for DevicePage {
             match explorer.handle_key_event(key) {
                 ExplorerResult::Selected(path) => {
                     self.explorer = None;
-                    if self.scatter_picker {
-                        self.scatter_picker = false;
-                        self.begin_scatter_review(ctx, path);
-                    } else {
-                        self.send(DeviceCommand::FileChosen(path));
-                    }
+                    self.send(DeviceCommand::FileChosen(path));
                 }
                 ExplorerResult::Cancelled => {
                     self.explorer = None;
-                    if self.scatter_picker {
-                        self.scatter_picker = false;
-                    } else {
-                        self.send(DeviceCommand::Cancel);
-                    }
+                    self.send(DeviceCommand::Cancel);
                 }
                 ExplorerResult::Pending => {}
+            }
+            return;
+        }
+
+        if let Some(picker) = &mut self.scatter_picker {
+            match picker.handle_key_event(key) {
+                ScatterPickerResult::Selected(path) => {
+                    self.scatter_picker = None;
+                    self.begin_scatter_review(ctx, path);
+                }
+                ScatterPickerResult::Cancelled => {
+                    self.scatter_picker = None;
+                }
+                ScatterPickerResult::Pending => {}
             }
             return;
         }
@@ -966,7 +976,7 @@ impl Page for DevicePage {
             self.reconnect = false;
             self.explorer = None;
             self.focused = FocusedPanel::Menu;
-            self.scatter_picker = false;
+            self.scatter_picker = None;
             self.scatter_review_mode = false;
             self.scatter_items.clear();
             self.scatter_path = None;
