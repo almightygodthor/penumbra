@@ -393,11 +393,6 @@ impl DevicePage {
     }
 
     fn handle_menu_input(&mut self, ctx: &mut AppCtx, key: KeyEvent) {
-        if let Some(picker) = &mut self.scatter_picker {
-            picker.render_panel(inner, frame.buffer_mut(), &ctx.theme);
-            return;
-        }
-
         if self.slot_mode {
             match key.code {
                 KeyCode::Esc => {
