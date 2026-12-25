@@ -13,7 +13,7 @@ use ratatui::widgets::{Paragraph, Widget};
 use crate::app::{AppCtx, AppPage};
 use crate::components::layout::{MainLayout, RectExt};
 use crate::components::{Component, DescriptionMenu, Stars};
-use crate::pages::{LOGO, LOGO_ASCII, Page};
+use crate::pages::{DA_MODE_INSTRUCTIONS, LOGO, LOGO_ASCII, Page};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
@@ -31,7 +31,7 @@ pub struct WelcomePage {
 impl WelcomePage {
     pub fn new() -> Self {
         let menu = description_menu![
-            ('*', "Enter DA Mode", "Connect to the device:\n1. Power off device.\n2. Hold both volume buttons together.\n3. Connect to your PC." => MenuAction::EnterDaMode),
+            ('*', "Enter DA Mode", DA_MODE_INSTRUCTIONS => MenuAction::EnterDaMode),
             ('*', "Options", "Configure Antumbra settings." => MenuAction::Options),
             ('*', "USB Driver Manager", "Check WinUSB status and open Zadig for installation or reinstall." => MenuAction::Drivers),
             ('*', "Quit", "Exit Antumbra." => MenuAction::Quit),

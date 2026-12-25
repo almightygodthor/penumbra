@@ -19,7 +19,18 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph, Row, Table, Widget};
+use ratatui::widgets::{
+    Block,
+    BorderType,
+    Borders,
+    Clear,
+    Padding,
+    Paragraph,
+    Row,
+    Table,
+    Widget,
+    Wrap,
+};
 use unicode_width::UnicodeWidthStr;
 
 use super::actions::{actions, load_scatter_review};
@@ -44,7 +55,7 @@ use crate::components::{
     Stars,
 };
 use crate::helpers::SoCExt;
-use crate::pages::Page;
+use crate::pages::{DA_MODE_INSTRUCTIONS, Page};
 use crate::pages::device::worker;
 
 /// Which panel currently receives key input.
@@ -735,19 +746,53 @@ impl DevicePage {
         }
 
         if !matches!(self.status, DeviceStatus::Connected(_)) {
-            let message = Paragraph::new(vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    " Waiting for device connection…",
-                    Style::default().fg(ctx.theme.warning).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    " (Plug device in BOOTROM or Preloader mode)",
-                    Style::default().fg(ctx.theme.muted),
-                )),
+            let max_line = DA_MODE_INSTRUCTIONS
+                .lines()
+                .map(UnicodeWidthStr::width)
+                .max()
+                .unwrap_or(0) as u16;
+            let box_width = (max_line + 4).min(inner.width);
+            let inner_box_width = box_width.saturating_sub(4).max(1) as usize;
+            let instruction_rows: u16 = DA_MODE_INSTRUCTIONS
+                .lines()
+                .map(|line| UnicodeWidthStr::width(line).max(1).div_ceil(inner_box_width) as u16)
+                .sum();
+            let box_height = instruction_rows + 2;
+            let container = inner.centered_fixed(inner.width, 2 + box_height);
+
+            let [status_area, _, box_area] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(0),
             ])
-            .alignment(Alignment::Center);
-            frame.render_widget(message, inner);
+            .areas(container);
+
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "Waiting for device connection…",
+                    Style::default().fg(ctx.theme.warning).add_modifier(Modifier::BOLD),
+                ))
+                .alignment(Alignment::Center),
+                status_area,
+            );
+
+            let msg_box_area = box_area.centered_fixed(box_width, box_height);
+            let lines: Vec<Line<'_>> = DA_MODE_INSTRUCTIONS
+                .lines()
+                .map(|line| Line::from(Span::styled(line, ctx.theme.style_info())))
+                .collect();
+            frame.render_widget(Clear, msg_box_area);
+            frame.render_widget(
+                Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(ctx.theme.style_border(false))
+                        .padding(Padding::horizontal(1))
+                        .style(Style::default().bg(ctx.theme.background)),
+                ),
+                msg_box_area,
+            );
             return;
         }
 

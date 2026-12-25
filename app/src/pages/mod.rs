@@ -17,6 +17,7 @@ use crate::app::AppCtx;
 
 pub const LOGO: &str = include_str!("../logo.txt");
 pub const LOGO_ASCII: &str = include_str!("../logo_ascii.txt");
+pub const DA_MODE_INSTRUCTIONS: &str = "Connect to the device:\n1. Power off device.\n2. Hold both volume buttons together.\n3. Connect to your PC.";
 
 pub trait Page {
     fn render(&mut self, frame: &mut Frame<'_>, ctx: &mut AppCtx);
