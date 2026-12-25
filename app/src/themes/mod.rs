@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use ratatui::style::{Color, Modifier, Style};
 
 mod catpuccin;
+mod christmas;
 mod froggy;
 mod gruvbox;
 mod penumbra;
@@ -107,6 +108,7 @@ pub fn load_themes() -> ThemeRegistry {
     themes.insert("catppuccin_mocha", catpuccin::catppuccin_mocha);
     themes.insert("penumbra", penumbra::penumbra);
     themes.insert("froggy", froggy::froggy_dark);
+    themes.insert("christmas", christmas::christmas);
 
     themes
 }
