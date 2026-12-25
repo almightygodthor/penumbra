@@ -220,6 +220,7 @@ impl DevicePage {
                     if matches!(status, DeviceStatus::Disconnected) {
                         self.progress_bar.reset();
                         self.busy = false;
+                        self.active_slot = None;
                     }
                     self.status = status;
                 }
@@ -289,7 +290,9 @@ impl DevicePage {
                         }
                     }
                     self.partition_list.state.select(Some(0));
-                    self.header_status = None;
+                    if !self.slot_mode {
+                        self.header_status = None;
+                    }
                 }
 
                 DeviceEvent::NeedFile { title, directories_only, extensions } => {
@@ -359,7 +362,9 @@ impl DevicePage {
                     if let Some(items) = self.saved_partition_items.take() {
                         self.partition_list.items = items;
                     }
-                    self.header_status = None;
+                    if !self.slot_mode {
+                        self.header_status = None;
+                    }
                 }
 
                 DeviceEvent::Fatal(msg) => {
@@ -390,13 +395,36 @@ impl DevicePage {
     fn handle_menu_input(&mut self, ctx: &mut AppCtx, key: KeyEvent) {
         if self.slot_mode {
             match key.code {
-                KeyCode::Esc => { self.slot_mode = false; self.slot_target = None; self.header_status = None; }
-                KeyCode::Char('a') | KeyCode::Char('A') => self.slot_target = Some(BootPartition::A),
-                KeyCode::Char('b') | KeyCode::Char('B') => self.slot_target = Some(BootPartition::B),
-                KeyCode::Char('r') | KeyCode::Char('R') => { self.busy = true; self.send(DeviceCommand::RefreshActiveSlot); }
+                KeyCode::Esc => {
+                    self.slot_mode = false;
+                    self.slot_target = None;
+                    self.header_status = None;
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Left => {
+                    self.slot_target = Some(BootPartition::A);
+                }
+                KeyCode::Char('b') | KeyCode::Char('B') | KeyCode::Right => {
+                    self.slot_target = Some(BootPartition::B);
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    if !matches!(self.status, DeviceStatus::Connected(_)) {
+                        error_dialog!(ctx, "Device not connected");
+                        return;
+                    }
+                    self.busy = true;
+                    self.header_status = Some("Reading active boot slot...".into());
+                    self.send(DeviceCommand::RefreshActiveSlot);
+                }
                 KeyCode::Enter => {
-                    let Some(slot) = self.slot_target.clone() else { return };
-                    if self.active_slot.as_deref() == Some(match slot { BootPartition::A => "A", BootPartition::B => "B" }) {
+                    if !matches!(self.status, DeviceStatus::Connected(_)) {
+                        error_dialog!(ctx, "Device not connected");
+                        return;
+                    }
+                    let Some(slot) = self.slot_target.clone() else {
+                        self.header_status = Some("Select slot A or B first.".into());
+                        return;
+                    };
+                    if self.active_slot.as_deref() == Some(slot_label(&slot)) {
                         self.header_status = Some("That slot is already active.".into());
                         return;
                     }
@@ -419,9 +447,14 @@ impl DevicePage {
                 if idx == total_actions {
                     self.slot_mode = true;
                     self.slot_target = None;
-                    self.active_slot = None;
-                    self.send(DeviceCommand::RefreshActiveSlot);
-                    self.busy = true;
+                    if matches!(self.status, DeviceStatus::Connected(_)) {
+                        self.busy = true;
+                        self.header_status = Some("Reading active boot slot...".into());
+                        self.send(DeviceCommand::RefreshActiveSlot);
+                    } else {
+                        self.active_slot = None;
+                        self.header_status = None;
+                    }
                     return;
                 }
                 if idx == total_actions + 1 {
@@ -520,7 +553,9 @@ impl DevicePage {
                         self.partition_list.items = items;
                     }
                     self.focused = FocusedPanel::Menu;
-                    self.header_status = None;
+                    if !self.slot_mode {
+                        self.header_status = None;
+                    }
                 }
                 KeyCode::Enter => {
                     let selected_names: Vec<String> = self.partition_list.checked_items()
@@ -688,8 +723,15 @@ impl DevicePage {
         frame.render_widget(menu_block.clone(), menu_area);
         self.menu.render(menu_block.inner(menu_area), frame.buffer_mut(), &ctx.theme);
 
+        let info_title = if self.scatter_review_mode {
+            " Scatter Image Review "
+        } else if self.slot_mode {
+            " Active Boot Slot "
+        } else {
+            " Device Info "
+        };
         let info_block = Block::default()
-            .title(if self.scatter_review_mode { " Scatter Image Review " } else { " Device Info " })
+            .title(info_title)
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(ctx.theme.style_border(self.partition_list.is_focused()));
@@ -723,21 +765,7 @@ impl DevicePage {
         }
 
         if self.slot_mode {
-            let current = self.active_slot.as_deref().unwrap_or("Unknown");
-            let target = self.slot_target.as_ref().map(|slot| match slot { BootPartition::A => "A", BootPartition::B => "B" }).unwrap_or("Not selected");
-            let lines = vec![
-                Line::from(""),
-                Line::from(vec![Span::styled("Current active slot: ", Style::default().fg(ctx.theme.text)), Span::styled(current, Style::default().fg(ctx.theme.warning).add_modifier(Modifier::BOLD))]),
-                Line::from(""),
-                Line::from(vec![Span::styled("[A]", Style::default().fg(ctx.theme.accent).add_modifier(Modifier::BOLD)), Span::raw(" Select slot A    "), Span::styled("[B]", Style::default().fg(ctx.theme.accent).add_modifier(Modifier::BOLD)), Span::raw(" Select slot B")]),
-                Line::from(vec![Span::styled("Selected target: ", Style::default().fg(ctx.theme.text)), Span::styled(target, Style::default().fg(ctx.theme.info).add_modifier(Modifier::BOLD))]),
-                Line::from(""),
-                Line::from(vec![Span::styled("[Enter]", Style::default().fg(ctx.theme.accent).add_modifier(Modifier::BOLD)), Span::raw(" Apply and verify    "), Span::styled("[R]", Style::default().fg(ctx.theme.accent).add_modifier(Modifier::BOLD)), Span::raw(" Refresh    "), Span::styled("[Esc]", Style::default().fg(ctx.theme.accent).add_modifier(Modifier::BOLD)), Span::raw(" Back")]),
-                Line::from(""),
-                Line::from(Span::styled("Slot changes update boot-control metadata in misc via DA.", Style::default().fg(ctx.theme.muted))),
-                Line::from(Span::styled("Ensure the target slot contains a bootable system before switching.", Style::default().fg(ctx.theme.warning))),
-            ];
-            frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), inner);
+            self.render_slot_mode(frame, inner, ctx);
             return;
         }
 
@@ -829,6 +857,166 @@ impl DevicePage {
         }
 
         self.partition_list.render(list_area, frame.buffer_mut(), &ctx.theme);
+    }
+
+    fn render_slot_mode(&self, frame: &mut Frame<'_>, inner: Rect, ctx: &AppCtx) {
+        if inner.width < 24 || inner.height < 10 {
+            return;
+        }
+
+        let panel_width = inner.width.saturating_sub(4).min(60);
+        let note_width = panel_width.max(1) as usize;
+        let notes = [
+            ("Slot changes update boot-control metadata in misc via DA.", ctx.theme.style_muted()),
+            (
+                "Ensure the target slot contains a bootable system before switching.",
+                Style::default().fg(ctx.theme.warning),
+            ),
+        ];
+        let note_rows: u16 = notes
+            .iter()
+            .map(|(text, _)| UnicodeWidthStr::width(*text).max(1).div_ceil(note_width) as u16)
+            .sum();
+
+        let container = inner.centered_fixed(panel_width, 12 + note_rows);
+        let [card_area, _, buttons_area, _, notes_area] = Layout::vertical([
+            Constraint::Length(7),
+            Constraint::Length(1),
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .areas(container);
+
+        let (conn_label, conn_style) = match self.status {
+            DeviceStatus::Disconnected => ("Disconnected", ctx.theme.style_muted()),
+            DeviceStatus::Connecting => (
+                "Connecting...",
+                Style::default().fg(ctx.theme.warning).add_modifier(Modifier::BOLD),
+            ),
+            DeviceStatus::Connected(_) => (
+                "Connected",
+                Style::default().fg(ctx.theme.success).add_modifier(Modifier::BOLD),
+            ),
+        };
+
+        let (current_label, current_style) = if let Some(slot) = &self.active_slot {
+            (
+                format!("Slot {slot}"),
+                Style::default().fg(ctx.theme.success).add_modifier(Modifier::BOLD),
+            )
+        } else if matches!(self.status, DeviceStatus::Connected(_)) {
+            (
+                "Unknown".to_string(),
+                Style::default().fg(ctx.theme.warning).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            ("Not connected".to_string(), ctx.theme.style_muted())
+        };
+
+        let (target_label, target_style) = match &self.slot_target {
+            Some(slot) => {
+                let name = slot_label(slot);
+                if self.active_slot.as_deref() == Some(name) {
+                    (
+                        format!("Slot {name} (active)"),
+                        Style::default().fg(ctx.theme.warning).add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    (
+                        format!("Slot {name}"),
+                        Style::default().fg(ctx.theme.info).add_modifier(Modifier::BOLD),
+                    )
+                }
+            }
+            None => ("Not selected".to_string(), ctx.theme.style_muted()),
+        };
+
+        let status_lines = vec![
+            Line::from(vec![
+                Span::styled(format!("{:<21}", "Device Status"), ctx.theme.style_muted()),
+                Span::styled(conn_label, conn_style),
+            ]),
+            Line::from(vec![
+                Span::styled(format!("{:<21}", "Current Active Slot"), ctx.theme.style_muted()),
+                Span::styled(current_label, current_style),
+            ]),
+            Line::from(vec![
+                Span::styled(format!("{:<21}", "Selected Target"), ctx.theme.style_muted()),
+                Span::styled(target_label, target_style),
+            ]),
+        ];
+
+        frame.render_widget(Clear, card_area);
+        frame.render_widget(
+            Paragraph::new(status_lines).wrap(Wrap { trim: true }).block(
+                Block::default()
+                    .title(Line::from(Span::styled(
+                        " Boot Slot Status ",
+                        ctx.theme.style_accent_bold(),
+                    )))
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(ctx.theme.style_border(false))
+                    .padding(Padding::new(2, 2, 1, 1))
+                    .style(Style::default().bg(ctx.theme.background)),
+            ),
+            card_area,
+        );
+
+        let btn_width = 18u16.min(buttons_area.width.saturating_sub(2) / 2);
+        let [_, slot_a_area, _, slot_b_area, _] = Layout::horizontal([
+            Constraint::Fill(1),
+            Constraint::Length(btn_width),
+            Constraint::Length(2),
+            Constraint::Length(btn_width),
+            Constraint::Fill(1),
+        ])
+        .areas(buttons_area);
+
+        self.render_slot_button(frame, slot_a_area, "A", BootPartition::A, ctx);
+        self.render_slot_button(frame, slot_b_area, "B", BootPartition::B, ctx);
+
+        let note_lines: Vec<Line<'_>> =
+            notes.iter().map(|(text, style)| Line::from(Span::styled(*text, *style))).collect();
+        frame.render_widget(
+            Paragraph::new(note_lines).alignment(Alignment::Center).wrap(Wrap { trim: true }),
+            notes_area,
+        );
+    }
+
+    fn render_slot_button(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        key: &str,
+        slot: BootPartition,
+        ctx: &AppCtx,
+    ) {
+        let name = slot_label(&slot);
+        let selected = self.slot_target.as_ref().map(slot_label) == Some(name);
+        let active = self.active_slot.as_deref() == Some(name);
+        let text =
+            if active { format!("[{key}] Slot {name} *") } else { format!("[{key}] Slot {name}") };
+        let style = if selected {
+            ctx.theme.style_accent_bold()
+        } else if active {
+            Style::default().fg(ctx.theme.success)
+        } else {
+            ctx.theme.style_muted()
+        };
+
+        frame.render_widget(Clear, area);
+        frame.render_widget(
+            Paragraph::new(text).alignment(Alignment::Center).style(style).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(ctx.theme.style_border(selected))
+                    .style(Style::default().bg(ctx.theme.background)),
+            ),
+            area,
+        );
     }
 
     fn render_progress(&mut self, frame: &mut Frame<'_>, area: Rect, ctx: &AppCtx) {
@@ -1016,5 +1204,12 @@ impl Page for DevicePage {
         self.stars.tick(ctx);
         self.progress_bar.tick(ctx);
         self.current_time = Self::now();
+    }
+}
+
+const fn slot_label(slot: &BootPartition) -> &'static str {
+    match slot {
+        BootPartition::A => "A",
+        BootPartition::B => "B",
     }
 }
