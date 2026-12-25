@@ -393,6 +393,11 @@ impl DevicePage {
     }
 
     fn handle_menu_input(&mut self, ctx: &mut AppCtx, key: KeyEvent) {
+        if let Some(picker) = &mut self.scatter_picker {
+            picker.render_panel(inner, frame.buffer_mut(), &ctx.theme);
+            return;
+        }
+
         if self.slot_mode {
             match key.code {
                 KeyCode::Esc => {
@@ -715,11 +720,13 @@ impl DevicePage {
             }
         }
 
+        let menu_focused =
+            self.menu.is_focused() && !self.slot_mode && self.scatter_picker.is_none();
         let menu_block = Block::default()
             .title(" Actions ")
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(ctx.theme.style_border(self.menu.is_focused()));
+            .border_style(ctx.theme.style_border(menu_focused));
         frame.render_widget(menu_block.clone(), menu_area);
         self.menu.render(menu_block.inner(menu_area), frame.buffer_mut(), &ctx.theme);
 
@@ -727,14 +734,18 @@ impl DevicePage {
             " Scatter Image Review "
         } else if self.slot_mode {
             " Active Boot Slot "
+        } else if self.scatter_picker.is_some() {
+            " Select Scatter File "
         } else {
             " Device Info "
         };
+        let info_focused =
+            self.partition_list.is_focused() || self.slot_mode || self.scatter_picker.is_some();
         let info_block = Block::default()
             .title(info_title)
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(ctx.theme.style_border(self.partition_list.is_focused()));
+            .border_style(ctx.theme.style_border(info_focused));
         frame.render_widget(info_block.clone(), info_area);
         let inner = info_block.inner(info_area);
 
@@ -761,6 +772,11 @@ impl DevicePage {
             .style(Style::default().fg(ctx.theme.muted))
             .alignment(Alignment::Center);
             frame.render_widget(help, help_area);
+            return;
+        }
+
+        if let Some(picker) = &mut self.scatter_picker {
+            picker.render_panel(inner, frame.buffer_mut(), &ctx.theme);
             return;
         }
 
@@ -1025,11 +1041,11 @@ impl DevicePage {
         self.progress_bar.render(block.inner(area), frame.buffer_mut(), &ctx.theme);
     }
 
-    const fn hints(&self) -> &'static str {
+    fn hints(&self) -> &'static str {
         if self.explorer.is_some() {
             "[↑/↓] Navigate • [Enter] Select • [Esc] Cancel"
-        } else if self.scatter_picker.is_some() {
-            "[↑/↓] Navigate • [Enter] Select • [Esc] Cancel"
+        } else if let Some(picker) = &self.scatter_picker {
+            picker.hints()
         } else if matches!(self.focused, FocusedPanel::PartitionMenu) {
             "[↑/↓] Navigate • [Space] Toggle • [Enter] Confirm • [Esc] Cancel"
         } else if self.slot_mode {
@@ -1103,13 +1119,6 @@ impl Page for DevicePage {
             let buf = frame.buffer_mut();
             Clear.render(popup_area, buf);
             explorer.render(popup_area, buf, &ctx.theme);
-        }
-
-        if let Some(picker) = &mut self.scatter_picker {
-            let popup_area = area.centered_pct(80, 80);
-            let buf = frame.buffer_mut();
-            Clear.render(popup_area, buf);
-            picker.render(popup_area, buf, &ctx.theme);
         }
     }
 

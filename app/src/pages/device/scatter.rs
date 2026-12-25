@@ -3,30 +3,33 @@
     SPDX-FileCopyrightText: 2026 Shomy
 */
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block,
     BorderType,
     Borders,
+    Clear,
     List,
     ListItem,
     ListState,
+    Padding,
     Paragraph,
     StatefulWidgetRef,
     Widget,
+    Wrap,
 };
 
 use super::actions::load_scatter_review;
-use crate::components::footer::Footer;
+use crate::components::RectExt;
 use crate::themes::Theme;
 
 pub enum ScatterPickerResult {
@@ -45,7 +48,8 @@ enum PickerMode {
 struct ScatterCandidate {
     path: PathBuf,
     name: String,
-    folder_label: String,
+    parent_dir: String,
+    found_count: usize,
     image_count: usize,
 }
 
@@ -78,6 +82,7 @@ pub struct ScatterPicker {
     cwd: PathBuf,
     drive_select: bool,
     detected: Vec<ScatterCandidate>,
+    detected_idx: usize,
     detected_state: ListState,
     entries: Vec<BrowseEntry>,
     browse_state: ListState,
@@ -88,7 +93,8 @@ pub struct ScatterPicker {
 
 impl ScatterPicker {
     const ELAPSED_MAX: Duration = Duration::from_millis(500);
-    const MAX_SCAN_DIRS: usize = 64;
+    const MAX_SCAN_DEPTH: usize = 2;
+    const MAX_SCAN_DIRS: usize = 128;
     const MAX_SCATTER_BYTES: u64 = 8 * 1024 * 1024;
 
     pub fn open() -> Self {
@@ -112,12 +118,27 @@ impl ScatterPicker {
             cwd,
             drive_select: false,
             detected,
+            detected_idx: 0,
             detected_state,
             entries,
             browse_state,
             search_buffer: String::new(),
             last_input_time: Instant::now(),
             status_note: None,
+        }
+    }
+
+    pub const fn hints(&self) -> &'static str {
+        match self.mode {
+            PickerMode::Detected => {
+                "[↑/↓] Select • [Enter] Open • [B] Browse • [R] Rescan • [Esc] Back"
+            }
+            PickerMode::Browse if self.detected.is_empty() => {
+                "[↑/↓] Nav • [Enter] Open • [Space] Scan XMLs • [Backspace] Up • [Esc] Back"
+            }
+            PickerMode::Browse => {
+                "[↑/↓] Nav • [Enter] Open • [Space] Scan XMLs • [Tab] Detected • [Esc] Back"
+            }
         }
     }
 
@@ -136,22 +157,25 @@ impl ScatterPicker {
         let total = self.detected.len() + 1;
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
-                let current = self.detected_state.selected().unwrap_or(0);
-                let prev = if current == 0 { total - 1 } else { current - 1 };
-                self.detected_state.select(Some(prev));
+                self.detected_idx = if self.detected_idx == 0 {
+                    total - 1
+                } else {
+                    self.detected_idx - 1
+                };
+                self.sync_detected_state();
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                let current = self.detected_state.selected().unwrap_or(0);
-                let next = if current + 1 >= total { 0 } else { current + 1 };
-                self.detected_state.select(Some(next));
+                self.detected_idx =
+                    if self.detected_idx + 1 >= total { 0 } else { self.detected_idx + 1 };
+                self.sync_detected_state();
             }
             KeyCode::PageUp => {
-                let current = self.detected_state.selected().unwrap_or(0);
-                self.detected_state.select(Some(current.saturating_sub(5)));
+                self.detected_idx = self.detected_idx.saturating_sub(5);
+                self.sync_detected_state();
             }
             KeyCode::PageDown => {
-                let current = self.detected_state.selected().unwrap_or(0);
-                self.detected_state.select(Some((current + 5).min(total - 1)));
+                self.detected_idx = (self.detected_idx + 5).min(total - 1);
+                self.sync_detected_state();
             }
             KeyCode::Char('b') | KeyCode::Char('B') | KeyCode::Tab => {
                 self.mode = PickerMode::Browse;
@@ -159,17 +183,17 @@ impl ScatterPicker {
             }
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 self.detected = detect_default_scatter(&self.cwd);
+                self.detected_idx = 0;
+                self.sync_detected_state();
                 if self.detected.is_empty() {
                     self.mode = PickerMode::Browse;
                     self.status_note = Some("No scatter .xml files found nearby.".into());
                 } else {
-                    self.detected_state.select(Some(0));
                     self.status_note = None;
                 }
             }
             KeyCode::Enter => {
-                let selected = self.detected_state.selected().unwrap_or(0);
-                if let Some(candidate) = self.detected.get(selected) {
+                if let Some(candidate) = self.detected.get(self.detected_idx) {
                     return ScatterPickerResult::Selected(candidate.path.clone());
                 }
                 self.mode = PickerMode::Browse;
@@ -179,6 +203,11 @@ impl ScatterPicker {
         }
 
         ScatterPickerResult::Pending
+    }
+
+    fn sync_detected_state(&mut self) {
+        let selected = (self.detected_idx < self.detected.len()).then_some(self.detected_idx);
+        self.detected_state.select(selected);
     }
 
     fn handle_browse_key(&mut self, key: KeyEvent) -> ScatterPickerResult {
@@ -269,13 +298,14 @@ impl ScatterPicker {
             _ => return,
         };
 
-        let found = scan_folder_for_scatter(&target, 2);
+        let found = scan_folder_for_scatter(&target, Self::MAX_SCAN_DEPTH);
         if found.is_empty() {
             self.status_note =
                 Some(format!("No scatter .xml files found in {}.", target.display()));
         } else {
             self.detected = found;
-            self.detected_state.select(Some(0));
+            self.detected_idx = 0;
+            self.sync_detected_state();
             self.mode = PickerMode::Detected;
             self.status_note = None;
         }
@@ -293,125 +323,146 @@ impl ScatterPicker {
         }
     }
 
-    pub fn render(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.accent))
-            .style(Style::default().bg(theme.background))
-            .title(" Select scatter file ");
-
-        let inner = block.inner(area);
-        block.render(area, buf);
-
-        let [header_area, list_area, footer_area] =
-            Layout::vertical([Constraint::Length(2), Constraint::Min(0), Constraint::Length(1)])
-                .areas(inner);
+    pub fn render_panel(&mut self, inner: Rect, buf: &mut Buffer, theme: &Theme) {
+        if inner.width < 24 || inner.height < 10 {
+            return;
+        }
 
         match self.mode {
-            PickerMode::Detected => {
-                self.render_detected(header_area, list_area, footer_area, buf, theme);
-            }
-            PickerMode::Browse => {
-                self.render_browse(header_area, list_area, footer_area, buf, theme);
-            }
+            PickerMode::Detected => self.render_detected(inner, buf, theme),
+            PickerMode::Browse => self.render_browse(inner, buf, theme),
         }
     }
 
-    fn render_detected(
-        &mut self,
-        header_area: Rect,
-        list_area: Rect,
-        footer_area: Rect,
-        buf: &mut Buffer,
-        theme: &Theme,
-    ) {
-        let [title_row, note_row] =
-            Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(header_area);
+    fn render_detected(&mut self, inner: Rect, buf: &mut Buffer, theme: &Theme) {
+        let panel_width = inner.width.saturating_sub(4).min(68);
+        let list_rows = (self.detected.len() as u16 * 2).max(2);
+        let max_card_height = inner.height.saturating_sub(4).max(6);
+        let card_height = (list_rows + 4).min(max_card_height);
+        let total_height = (card_height + 4).min(inner.height);
 
-        let heading = format!(" Detected {} scatter XML file(s)", self.detected.len());
-        Paragraph::new(heading)
-            .style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD))
-            .render(title_row, buf);
+        let container = inner.centered_fixed(panel_width, total_height);
+        let [card_area, _, btn_area] = Layout::vertical([
+            Constraint::Min(6),
+            Constraint::Length(1),
+            Constraint::Length(3),
+        ])
+        .areas(container);
 
-        let sub = self
-            .status_note
-            .as_deref()
-            .unwrap_or(" Choose a scatter XML or browse another folder");
-        Paragraph::new(sub).style(theme.style_muted()).render(note_row, buf);
+        let card_title = format!(" Detected Scatter XML ({}) ", self.detected.len());
+        let card_block = Block::default()
+            .title(Line::from(Span::styled(card_title, theme.style_accent_bold())))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme.style_border(false))
+            .padding(Padding::new(2, 2, 1, 1))
+            .style(Style::default().bg(theme.background));
 
-        let selected = self.detected_state.selected();
+        let list_area = card_block.inner(card_area);
+        Clear.render(card_area, buf);
+        card_block.render(card_area, buf);
+
+        let loc_max = list_area.width.saturating_sub(14).max(16) as usize;
         let highlight_style =
             Style::default().bg(theme.accent).fg(theme.background).add_modifier(Modifier::BOLD);
 
-        let mut items: Vec<ListItem<'_>> = self
+        let items: Vec<ListItem<'_>> = self
             .detected
             .iter()
             .enumerate()
             .map(|(idx, candidate)| {
-                let is_selected = selected == Some(idx);
-                let meta = if candidate.folder_label.is_empty() {
-                    format!("{} images", candidate.image_count)
-                } else {
-                    format!("{} • {} images", candidate.folder_label, candidate.image_count)
-                };
+                let is_selected = self.detected_state.selected() == Some(idx);
                 let name_style = if is_selected {
                     highlight_style
                 } else {
                     Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
                 };
-                let meta_style = if is_selected { highlight_style } else { theme.style_muted() };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!("{}  ", candidate.name), name_style),
-                    Span::styled(format!("({meta})"), meta_style),
-                ]))
+                let count_style = if is_selected {
+                    highlight_style
+                } else if candidate.found_count == candidate.image_count {
+                    Style::default().fg(theme.success)
+                } else {
+                    Style::default().fg(theme.warning)
+                };
+                let loc_style = if is_selected { highlight_style } else { theme.style_muted() };
+                let loc = short_location(&candidate.parent_dir, loc_max);
+
+                ListItem::new(vec![
+                    Line::from(vec![
+                        Span::styled(format!("{}  —  ", candidate.name), name_style),
+                        Span::styled(
+                            format!("{}/{} images", candidate.found_count, candidate.image_count),
+                            count_style,
+                        ),
+                    ]),
+                    Line::from(Span::styled(format!("Location: {loc}"), loc_style)),
+                ])
             })
             .collect();
-
-        let browse_selected = selected == Some(self.detected.len());
-        let browse_style = if browse_selected {
-            highlight_style
-        } else {
-            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
-        };
-        items.push(ListItem::new(Line::from(Span::styled("Browse folders...", browse_style))));
 
         let list = List::new(items).highlight_symbol(">> ").highlight_style(highlight_style);
         StatefulWidgetRef::render_ref(&list, list_area, buf, &mut self.detected_state);
 
-        Footer::new("[↑/↓] Navigate • [Enter] Select • [B] Browse • [R] Rescan • [Esc] Cancel")
-            .render(footer_area, buf, theme);
+        let browse_focused = self.detected_idx >= self.detected.len();
+        let browse_rect = btn_area.centered_fixed(34, 3);
+        let browse_style =
+            if browse_focused { theme.style_accent_bold() } else { theme.style_muted() };
+        Clear.render(browse_rect, buf);
+        Paragraph::new("[B] Browse Folders Manually")
+            .alignment(Alignment::Center)
+            .style(browse_style)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(theme.style_border(browse_focused))
+                    .style(Style::default().bg(theme.background)),
+            )
+            .render(browse_rect, buf);
     }
 
-    fn render_browse(
-        &mut self,
-        header_area: Rect,
-        list_area: Rect,
-        footer_area: Rect,
-        buf: &mut Buffer,
-        theme: &Theme,
-    ) {
-        let [title_row, note_row] =
-            Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(header_area);
+    fn render_browse(&mut self, inner: Rect, buf: &mut Buffer, theme: &Theme) {
+        let panel_width = inner.width.saturating_sub(4).min(68);
+        let panel_height = inner.height.saturating_sub(2).max(9);
+        let container = inner.centered_fixed(panel_width, panel_height);
 
-        let path_title = if self.drive_select {
-            " Select drive".to_string()
-        } else {
-            format!(" 📂 {}", self.cwd.display())
-        };
-        Paragraph::new(path_title)
-            .style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD))
-            .render(title_row, buf);
+        let [card_area, _, note_area] = Layout::vertical([
+            Constraint::Min(6),
+            Constraint::Length(1),
+            Constraint::Length(2),
+        ])
+        .areas(container);
 
-        let has_xml_or_sub = self.entries.iter().any(|e| !matches!(e, BrowseEntry::Parent));
-        let sub = if let Some(note) = &self.status_note {
-            (note.as_str(), Style::default().fg(theme.warning))
-        } else if !has_xml_or_sub {
-            (" No subfolders or .xml files in this folder", theme.style_muted())
+        let card_title = Span::styled(" Browse Folders & Scatter XML ", theme.style_accent_bold());
+        let card_block = Block::default()
+            .title(Line::from(card_title))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme.style_border(false))
+            .padding(Padding::new(2, 2, 1, 1))
+            .style(Style::default().bg(theme.background));
+
+        let card_inner = card_block.inner(card_area);
+        Clear.render(card_area, buf);
+        card_block.render(card_area, buf);
+
+        let [path_row, divider_row, list_area] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .areas(card_inner);
+
+        let path_max = card_inner.width.saturating_sub(9).max(16) as usize;
+        let path_text = if self.drive_select {
+            "Folder: Select Windows drive".to_string()
         } else {
-            (" Showing folders and .xml files only", theme.style_muted())
+            format!("Folder: {}", short_location(&self.cwd.to_string_lossy(), path_max))
         };
-        Paragraph::new(sub.0).style(sub.1).render(note_row, buf);
+        Paragraph::new(path_text).style(theme.style_accent_bold()).render(path_row, buf);
+        Paragraph::new("─".repeat(card_inner.width as usize))
+            .style(theme.style_muted())
+            .render(divider_row, buf);
 
         let selected = self.browse_state.selected();
         let highlight_style =
@@ -436,15 +487,25 @@ impl ScatterPicker {
             })
             .collect();
 
-        let list = List::new(items).highlight_style(highlight_style);
+        let list = List::new(items).highlight_symbol(">> ").highlight_style(highlight_style);
         StatefulWidgetRef::render_ref(&list, list_area, buf, &mut self.browse_state);
 
-        let hints = if self.detected.is_empty() {
-            "[↑/↓] Nav • [Enter] Open • [Space] Scan XMLs • [Backspace] Up • [Esc] Cancel"
+        let has_xml_or_sub = self.entries.iter().any(|e| !matches!(e, BrowseEntry::Parent));
+        let top_note = if let Some(note) = &self.status_note {
+            Span::styled(note.as_str(), Style::default().fg(theme.warning))
+        } else if !has_xml_or_sub {
+            Span::styled("No subfolders or .xml files in this folder.", theme.style_muted())
         } else {
-            "[↑/↓] Nav • [Enter] Open • [Space] Scan XMLs • [Tab] Detected • [Esc] Cancel"
+            Span::styled("Showing folder names and .xml files only.", theme.style_muted())
         };
-        Footer::new(hints).render(footer_area, buf, theme);
+        let bottom_note = Span::styled(
+            "Press [Space] on a folder to scan inside it for scatter XMLs.",
+            theme.style_muted(),
+        );
+        Paragraph::new(vec![Line::from(top_note), Line::from(bottom_note)])
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: true })
+            .render(note_area, buf);
     }
 }
 
@@ -468,13 +529,13 @@ fn detect_default_scatter(cwd: &Path) -> Vec<ScatterCandidate> {
     let mut seen = HashSet::new();
     let mut results = Vec::new();
     for root in &roots {
-        collect_scatter_files(root, root, 1, &mut seen, &mut results);
+        collect_scatter_files(root, ScatterPicker::MAX_SCAN_DEPTH, &mut seen, &mut results);
     }
     if results.is_empty()
         && let Some(desktop) = dirs::desktop_dir()
         && !roots.contains(&desktop)
     {
-        collect_scatter_files(&desktop, &desktop, 1, &mut seen, &mut results);
+        collect_scatter_files(&desktop, ScatterPicker::MAX_SCAN_DEPTH, &mut seen, &mut results);
     }
     sort_candidates(&mut results);
     results
@@ -483,22 +544,23 @@ fn detect_default_scatter(cwd: &Path) -> Vec<ScatterCandidate> {
 fn scan_folder_for_scatter(root: &Path, max_depth: usize) -> Vec<ScatterCandidate> {
     let mut seen = HashSet::new();
     let mut results = Vec::new();
-    collect_scatter_files(root, root, max_depth, &mut seen, &mut results);
+    collect_scatter_files(root, max_depth, &mut seen, &mut results);
     sort_candidates(&mut results);
     results
 }
 
 fn collect_scatter_files(
-    base_root: &Path,
     start_dir: &Path,
     max_depth: usize,
     seen: &mut HashSet<PathBuf>,
     results: &mut Vec<ScatterCandidate>,
 ) {
-    let mut stack = vec![(start_dir.to_path_buf(), 0usize)];
+    // Breadth-first traversal ensures depth 1/2 ROM folders are inspected
+    // before deep subdirectories exhaust the directory budget.
+    let mut queue = VecDeque::from([(start_dir.to_path_buf(), 0usize)]);
     let mut visited_dirs = 0usize;
 
-    while let Some((dir, depth)) = stack.pop() {
+    while let Some((dir, depth)) = queue.pop_front() {
         if visited_dirs >= ScatterPicker::MAX_SCAN_DIRS {
             break;
         }
@@ -509,7 +571,7 @@ fn collect_scatter_files(
             let path = entry.path();
             if path.is_dir() {
                 if depth < max_depth && !should_skip_dir(&path) {
-                    stack.push((path, depth + 1));
+                    queue.push_back((path, depth + 1));
                 }
                 continue;
             }
@@ -523,14 +585,14 @@ fn collect_scatter_files(
                 continue;
             }
 
-            if let Some(candidate) = scatter_candidate(base_root, &path) {
+            if let Some(candidate) = scatter_candidate(&path) {
                 results.push(candidate);
             }
         }
     }
 }
 
-fn scatter_candidate(base_root: &Path, path: &Path) -> Option<ScatterCandidate> {
+fn scatter_candidate(path: &Path) -> Option<ScatterCandidate> {
     let meta = fs::metadata(path).ok()?;
     if meta.len() > ScatterPicker::MAX_SCATTER_BYTES {
         return None;
@@ -542,25 +604,45 @@ fn scatter_candidate(base_root: &Path, path: &Path) -> Option<ScatterCandidate> 
     }
 
     let image_count = items.iter().filter(|item| item.downloadable).count();
+    let found_count = items.iter().filter(|item| item.downloadable && item.found).count();
     let name = path.file_name()?.to_string_lossy().into_owned();
-    let folder_label = path
+    let parent_dir = path
         .parent()
-        .and_then(|parent| parent.strip_prefix(base_root).ok())
-        .map(|rel| rel.to_string_lossy().into_owned())
+        .map(|parent| parent.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    Some(ScatterCandidate { path: path.to_path_buf(), name, folder_label, image_count })
+    Some(ScatterCandidate {
+        path: path.to_path_buf(),
+        name,
+        parent_dir,
+        found_count,
+        image_count,
+    })
 }
 
 fn sort_candidates(candidates: &mut [ScatterCandidate]) {
     candidates.sort_by(|a, b| {
-        a.folder_label
-            .is_empty()
-            .cmp(&b.folder_label.is_empty())
-            .reverse()
-            .then_with(|| a.folder_label.to_lowercase().cmp(&b.folder_label.to_lowercase()))
+        a.parent_dir
+            .to_lowercase()
+            .cmp(&b.parent_dir.to_lowercase())
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
+}
+
+fn short_location(path: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = path.chars().collect();
+    if chars.len() <= max_chars || max_chars < 8 {
+        return path.to_string();
+    }
+
+    let tail_len = max_chars.saturating_sub(3);
+    let tail_start = chars.len() - tail_len;
+    let slice: String = chars[tail_start..].iter().collect();
+    let trimmed = slice
+        .find(['\\', '/'])
+        .map(|idx| &slice[idx..])
+        .unwrap_or(&slice);
+    format!("...{trimmed}")
 }
 
 fn should_skip_dir(path: &Path) -> bool {
@@ -570,6 +652,10 @@ fn should_skip_dir(path: &Path) -> bool {
     name.starts_with('.')
         || name.eq_ignore_ascii_case("target")
         || name.eq_ignore_ascii_case("node_modules")
+        || name.eq_ignore_ascii_case("appdata")
+        || name.eq_ignore_ascii_case("windows")
+        || name.eq_ignore_ascii_case("program files")
+        || name.eq_ignore_ascii_case("program files (x86)")
 }
 
 fn is_xml_file(path: &Path) -> bool {
@@ -628,7 +714,7 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{BrowseEntry, list_dir_entries, scan_folder_for_scatter};
+    use super::{BrowseEntry, list_dir_entries, scan_folder_for_scatter, short_location};
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -653,8 +739,12 @@ mod tests {
     }
 
     #[test]
-    fn scan_folder_detects_multiple_scatter_xmls_and_ignores_other_xml() {
+    fn scan_folder_detects_nested_same_named_scatter_xmls() {
         let root = temp_dir("scan");
+        let rom_dir = root.join("cosportrom");
+        let images_dir = rom_dir.join("images");
+        fs::create_dir_all(&images_dir).unwrap();
+
         let scatter_body = concat!(
             "<scatter><partition_index name=\"0\">",
             "<partition_name>boot</partition_name>",
@@ -662,14 +752,21 @@ mod tests {
             "<is_download>true</is_download>",
             "</partition_index></scatter>",
         );
-        fs::write(root.join("official_deeptest.xml"), scatter_body).unwrap();
-        fs::write(root.join("unofficial_unlock.xml"), scatter_body).unwrap();
-        fs::write(root.join("config.xml"), "<config><value>1</value></config>").unwrap();
+        fs::write(rom_dir.join("MT6895_scatter.xml"), scatter_body).unwrap();
+        fs::write(images_dir.join("MT6895_scatter.xml"), scatter_body).unwrap();
+        fs::write(rom_dir.join("config.xml"), "<config><value>1</value></config>").unwrap();
 
-        let found = scan_folder_for_scatter(&root, 1);
-        let names: Vec<&str> = found.iter().map(|item| item.name.as_str()).collect();
-        assert_eq!(names, vec!["official_deeptest.xml", "unofficial_unlock.xml"]);
+        let found = scan_folder_for_scatter(&root, 2);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().any(|item| item.parent_dir.ends_with("cosportrom")));
+        assert!(found.iter().any(|item| item.parent_dir.ends_with("images")));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn short_location_keeps_trailing_folder_names() {
+        let path = r"C:\Users\HAWK\Desktop\cosportrom\images";
+        assert_eq!(short_location(path, 26), r"...\cosportrom\images");
     }
 }
